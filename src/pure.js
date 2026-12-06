@@ -11,7 +11,23 @@ import act, {
   setReactActEnvironment,
 } from './act-compat'
 import {fireEvent} from './fire-event'
-import {getConfig, configure} from './config'
+import {
+  getConfig,
+  configure,
+  captureConfigBaseline,
+  restoreConfigBaseline,
+  resetConfig,
+} from './config'
+import {
+  clearConfigClients,
+  clearRenderSnapshots,
+  configMigration,
+  CONFIG_PATH,
+  consumeAsyncChain,
+  createConfigSnapshot,
+  createTrackedWrapper,
+  recordRenderSnapshot,
+} from './config-runtime'
 
 function jestFakeTimersAreEnabled() {
   /* istanbul ignore else */
@@ -30,13 +46,13 @@ function jestFakeTimersAreEnabled() {
 let inEventWrapper = false
 
 configureDTL({
-  unstable_advanceTimersWrapper: cb => {
+  unstable_advanceTimersWrapper: createTrackedWrapper(cb => {
     return act(cb)
-  },
+  }),
   // We just want to run `waitFor` without IS_REACT_ACT_ENVIRONMENT
   // But that's not necessarily how `asyncWrapper` is used since it's a public method.
   // Let's just hope nobody else is using it.
-  asyncWrapper: async cb => {
+  asyncWrapper: createTrackedWrapper(async cb => {
     const previousActEnvironment = getIsReactActEnvironment()
     setReactActEnvironment(false)
     try {
@@ -58,8 +74,8 @@ configureDTL({
     } finally {
       setReactActEnvironment(previousActEnvironment)
     }
-  },
-  eventWrapper: cb => {
+  }),
+  eventWrapper: createTrackedWrapper(cb => {
     if (inEventWrapper) {
       return cb()
     }
@@ -73,8 +89,20 @@ configureDTL({
     } finally {
       inEventWrapper = false
     }
-  },
+  }),
 })
+
+// Capture the pristine RTL defaults (including the tracked wrappers) as the
+// global baseline. `cleanup` restores it after waiting for the async chain,
+// and the migration manager uses it as the explicit degradation/rollback
+// target so the legacy behavior keeps working at runtime.
+captureConfigBaseline()
+const rtlBaselineSnapshot = createConfigSnapshot(getConfig(), {
+  source: 'rtl-baseline',
+  path: CONFIG_PATH.LEGACY_ACT,
+})
+configMigration.setFallbackSnapshot(rtlBaselineSnapshot)
+configMigration.commit(rtlBaselineSnapshot)
 
 // Ideally we'd just use a WeakMap where containers are keys and roots are values.
 // We use two variables so that we can bail out in constant time when we render with a new container (most common use case)
@@ -274,6 +302,18 @@ function render(
     container = baseElement.appendChild(document.createElement('div'))
   }
 
+  // Take an immutable configuration snapshot for this render. The snapshot
+  // binds the wrappers/clients/global config as they are now; switching a
+  // wrapper or the migration default path afterwards only affects later
+  // renders and operations, never this render's snapshot.
+  const renderSnapshot = recordRenderSnapshot(
+    createConfigSnapshot(getConfig(), {
+      source: 'render',
+      path:
+        configMigration.getActiveSnapshot()?.path ?? CONFIG_PATH.ASYNC_WRAPPER,
+    }),
+  )
+
   let root
   // eslint-disable-next-line no-negated-condition -- we want to map the evolution of this over time. The root is created first. Only later is it reused so we don't want to read the case that happens later first.
   if (!mountedContainers.has(container)) {
@@ -287,7 +327,7 @@ function render(
       reactStrictMode,
     })
 
-    mountedRootEntries.push({container, root})
+    mountedRootEntries.push({container, root, snapshot: renderSnapshot})
     // we'll add it to the mounted containers regardless of whether it's actually
     // added to document.body so the cleanup method works regardless of whether
     // they're passing us a custom container or not.
@@ -299,6 +339,8 @@ function render(
       /* istanbul ignore else */
       if (rootEntry.container === container) {
         root = rootEntry.root
+        // The latest render on a reused container owns the current snapshot.
+        rootEntry.snapshot = renderSnapshot
       }
     })
   }
@@ -315,6 +357,10 @@ function render(
 }
 
 function cleanup() {
+  // Unmount and remove every mounted container synchronously. This keeps the
+  // historical cleanup contract (the document is empty immediately after
+  // `cleanup()` returns) even though the function now also returns a promise
+  // that waits for in-flight async wrapper chains.
   mountedRootEntries.forEach(({root, container}) => {
     act(() => {
       root.unmount()
@@ -325,6 +371,26 @@ function cleanup() {
   })
   mountedRootEntries.length = 0
   mountedContainers.clear()
+  clearRenderSnapshots()
+
+  return finishCleanup()
+}
+
+/**
+ * Await the async wrapper chain started by the test and then restore the
+ * global configuration defaults. Restoration runs in `finally` so it happens
+ * even when the chain rejects; the rejection itself is the original error
+ * (never wrapped), so callers see the failure that actually occurred.
+ */
+async function finishCleanup() {
+  const asyncChain = consumeAsyncChain()
+  try {
+    await asyncChain
+  } finally {
+    restoreConfigBaseline()
+    clearConfigClients()
+    configMigration.reset()
+  }
 }
 
 function renderHook(renderCallback, options = {}) {
@@ -368,6 +434,20 @@ function renderHook(renderCallback, options = {}) {
 
 // just re-export everything from dom-testing-library
 export * from '@testing-library/dom'
-export {render, renderHook, cleanup, act, fireEvent, getConfig, configure}
+// Configuration snapshots, async-chain tracking and the versioned migration
+// manager used to migrate between the synchronous-act and async-wrapper paths.
+export * from './config-runtime'
+export {
+  render,
+  renderHook,
+  cleanup,
+  act,
+  fireEvent,
+  getConfig,
+  configure,
+  captureConfigBaseline,
+  restoreConfigBaseline,
+  resetConfig,
+}
 
 /* eslint func-name-matching:0 */
