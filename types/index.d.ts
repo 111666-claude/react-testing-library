@@ -6,6 +6,7 @@ import {
   BoundFunction,
   prettyFormat,
   Config as ConfigDTL,
+  EventType,
 } from '@testing-library/dom'
 import {act as reactDeprecatedAct} from 'react-dom/test-utils'
 //@ts-ignore
@@ -275,6 +276,35 @@ export function renderHook<
  * Unmounts React trees that were mounted with render.
  */
 export function cleanup(): void
+
+export interface FireEventAsyncOptions {
+  /**
+   * Cancels the operation. Any dispatch or flush that has not started yet is
+   * skipped and the returned promise rejects with the signal's reason.
+   */
+  signal?: AbortSignal | undefined
+}
+
+/**
+ * Async variant of `fireEvent`. Dispatches the event inside the configured
+ * `eventWrapper`, then awaits the configured `asyncWrapper` and flushes React
+ * state updates produced by async event listeners before resolving.
+ * Resolves with the return value of `dispatchEvent` (`false` when the event
+ * was cancelled by a handler).
+ */
+export type FireEventAsyncFunction = (
+  element: Document | Element | Window | Node,
+  event: Event,
+  options?: FireEventAsyncOptions,
+) => Promise<boolean>
+export type FireEventAsyncObject = {
+  [K in EventType]: (
+    element: Document | Element | Window | Node,
+    init?: {},
+    options?: FireEventAsyncOptions,
+  ) => Promise<boolean>
+}
+export const fireEventAsync: FireEventAsyncFunction & FireEventAsyncObject
 
 /**
  * Simply calls React.act(cb)

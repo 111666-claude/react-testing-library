@@ -1,5 +1,5 @@
 import * as React from 'react'
-import {render, fireEvent, screen, waitFor, renderHook} from '.'
+import {render, fireEvent, fireEventAsync, screen, waitFor, renderHook} from '.'
 import * as pure from './pure'
 
 export async function testRender() {
@@ -62,6 +62,18 @@ export function testSVGRenderOptions() {
 export function testFireEvent() {
   const {container} = render(<button />)
   fireEvent.click(container)
+}
+
+export async function testFireEventAsync() {
+  const {container} = render(<button />)
+  expectType<Promise<boolean>, ReturnType<typeof fireEventAsync.click>>(
+    fireEventAsync.click(container),
+  )
+  await fireEventAsync(container, new MouseEvent('click'))
+  await fireEventAsync.click(container, undefined, {
+    signal: new AbortController().signal,
+  })
+  await pure.fireEventAsync.mouseEnter(container)
 }
 
 export function testConfigure() {

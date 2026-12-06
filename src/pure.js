@@ -10,7 +10,7 @@ import act, {
   getIsReactActEnvironment,
   setReactActEnvironment,
 } from './act-compat'
-import {fireEvent} from './fire-event'
+import {fireEvent, fireEventAsync} from './fire-event'
 import {getConfig, configure} from './config'
 
 function jestFakeTimersAreEnabled() {
@@ -368,6 +368,15 @@ function renderHook(renderCallback, options = {}) {
 
 // just re-export everything from dom-testing-library
 export * from '@testing-library/dom'
-export {render, renderHook, cleanup, act, fireEvent, getConfig, configure}
+export {
+  render,
+  renderHook,
+  cleanup,
+  act,
+  fireEvent,
+  fireEventAsync,
+  getConfig,
+  configure,
+}
 
 /* eslint func-name-matching:0 */
