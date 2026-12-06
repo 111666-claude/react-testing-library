@@ -161,6 +161,32 @@ export interface RenderOptions<
    * If defined, overrides the value of `reactStrictMode` set in `configure`.
    */
   reactStrictMode?: boolean
+  /**
+   * Additional DOM roots (such as the containers passed to React's
+   * `createPortal`) that the queries returned by this `render` instance should
+   * search in addition to `baseElement`.
+   *
+   * The query scope is always bound to the render instance and its
+   * `baseElement`; portal exposure is opt-in and must be declared explicitly
+   * so portals mounted into the shared `document.body` cannot make queries
+   * from different render instances (or tests) hit each other's nodes.
+   *
+   * Accepts a single element/document fragment or an array of them. The
+   * `portalContainers` plural alias is accepted as well.
+   */
+  portalContainer?:
+    | RendererableContainer
+    | HydrateableContainer
+    | DocumentFragment
+    | Array<RendererableContainer | HydrateableContainer | DocumentFragment>
+  /**
+   * Plural alias for {@link RenderOptions.portalContainer}.
+   */
+  portalContainers?:
+    | RendererableContainer
+    | HydrateableContainer
+    | DocumentFragment
+    | Array<RendererableContainer | HydrateableContainer | DocumentFragment>
 }
 
 type Omit<T, K extends keyof T> = Pick<T, Exclude<keyof T, K>>
