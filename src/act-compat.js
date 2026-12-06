@@ -33,6 +33,34 @@ function getIsReactActEnvironment() {
   return getGlobalThis().IS_REACT_ACT_ENVIRONMENT
 }
 
+// React's `act` aggregates every error parked in its internal queue into an
+// `AggregateError` (with an empty message) once more than one error is queued.
+// A single failure (for example a throwing effect cleanup during a re-entrant
+// unmount) can be queued more than once through React's commit/error-reporting
+// paths, so the aggregate may contain the exact same error object several
+// times. Collapse duplicate entries and, when there is a single distinct
+// original error, re-throw that error itself so callers keep the original
+// message, identity and stack. Genuinely distinct failures are preserved.
+function normalizeActError(error) {
+  if (
+    error !== null &&
+    typeof error === 'object' &&
+    Array.isArray(error.errors) &&
+    error.errors.length > 0
+  ) {
+    const distinctErrors = []
+    for (const queuedError of error.errors) {
+      if (!distinctErrors.includes(queuedError)) {
+        distinctErrors.push(queuedError)
+      }
+    }
+    if (distinctErrors.length === 1) {
+      return distinctErrors[0]
+    }
+  }
+  return error
+}
+
 function withGlobalActEnvironment(actImplementation) {
   return callback => {
     const previousActEnvironment = getIsReactActEnvironment()
@@ -62,7 +90,7 @@ function withGlobalActEnvironment(actImplementation) {
               },
               error => {
                 setIsReactActEnvironment(previousActEnvironment)
-                reject(error)
+                reject(normalizeActError(error))
               },
             )
           },
@@ -75,7 +103,7 @@ function withGlobalActEnvironment(actImplementation) {
       // Can't be a `finally {}` block since we don't know if we have to immediately restore IS_REACT_ACT_ENVIRONMENT
       // or if we have to await the callback first.
       setIsReactActEnvironment(previousActEnvironment)
-      throw error
+      throw normalizeActError(error)
     }
   }
 }

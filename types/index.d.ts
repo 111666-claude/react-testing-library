@@ -184,6 +184,10 @@ export function render(
 export interface RenderHookResult<Result, Props> {
   /**
    * Triggers a re-render. The props will be passed to your renderHook callback.
+   *
+   * Throws the error of the current render generation (including errors from
+   * effect cleanups flushed by the render) to the caller, so failures are
+   * attributed to the running test instead of being deferred.
    */
   rerender: (props?: Props) => void
   /**
@@ -195,10 +199,30 @@ export interface RenderHookResult<Result, Props> {
      * The value returned by your renderHook callback
      */
     current: Result
+    /**
+     * Terminal state of the latest render generation:
+     * - `idle`: before the first render settles
+     * - `success`: the latest render returned a value and committed
+     * - `error`: the latest render (or its flushed cleanup) threw; `error`
+     *   holds the original error and `current` keeps the last good value
+     * - `cancelled`: the hook instance was unmounted; new results are rejected
+     */
+    status?: 'idle' | 'success' | 'error' | 'cancelled' | undefined
+    /**
+     * The original error of the latest failed render/cleanup terminal, if any.
+     */
+    error?: unknown
+    /**
+     * Monotonic id of the latest render generation (`0` is the initial render).
+     */
+    generation?: number
   }
   /**
    * Unmounts the test component. This is useful for when you need to test
    * any cleanup your useEffects have.
+   *
+   * Idempotent: calling it more than once is a no-op and effect cleanups run
+   * exactly once. Errors from cleanups are thrown to the caller.
    */
   unmount: () => void
 }

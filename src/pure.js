@@ -105,6 +105,11 @@ function createConcurrentRoot(
     hydrate,
     onCaughtError,
     onRecoverableError,
+    // Internal-only: renderHook uses this to capture errors (notably effect
+    // cleanup errors from a re-entrant unmount) that React reports outside an
+    // active `act` flush. The public `onUncaughtError` option is rejected by
+    // `render`; this channel is never exposed to callers.
+    onUncaughtError,
     ui,
     wrapper: WrapperComponent,
     reactStrictMode,
@@ -119,13 +124,14 @@ function createConcurrentRoot(
           wrapUiIfNeeded(ui, WrapperComponent),
           reactStrictMode,
         ),
-        {onCaughtError, onRecoverableError},
+        {onCaughtError, onRecoverableError, onUncaughtError},
       )
     })
   } else {
     root = ReactDOMClient.createRoot(container, {
       onCaughtError,
       onRecoverableError,
+      onUncaughtError,
     })
   }
 
@@ -248,6 +254,7 @@ function render(
     hydrate = false,
     wrapper,
     reactStrictMode,
+    __rtlOnUncaughtError,
   } = {},
 ) {
   if (onUncaughtError !== undefined) {
@@ -282,6 +289,7 @@ function render(
       hydrate,
       onCaughtError,
       onRecoverableError,
+      onUncaughtError: __rtlOnUncaughtError,
       ui,
       wrapper,
       reactStrictMode,
@@ -314,17 +322,71 @@ function render(
   })
 }
 
+function removeContainerFromDocument(container) {
+  // `document.body` can be `null` when rendering into `document` on React 18,
+  // since unmounting that root removes the `<html>` element.
+  if (document.body != null && container.parentNode === document.body) {
+    document.body.removeChild(container)
+  }
+}
+
+function aggregateCleanupErrors(errors) {
+  if (errors.length === 1) {
+    return errors[0]
+  }
+  // Preserve every original error on the thrown error so callers/reviewers can
+  // recover the full failure set without relying on the AggregateError global.
+  const error = new Error(
+    `Errors occurred while cleaning up React roots: ${errors
+      .map(item => (item && item.message) || String(item))
+      .join('; ')}`,
+  )
+  error.errors = errors
+  return error
+}
+
 function cleanup() {
-  mountedRootEntries.forEach(({root, container}) => {
-    act(() => {
-      root.unmount()
-    })
-    if (container.parentNode === document.body) {
-      document.body.removeChild(container)
+  // Snapshot and clear the registries up front so a re-entrant cleanup (for
+  // example a root unmounted from inside another root's effect) can never
+  // mutate the list we are iterating, and so the next test always starts with
+  // empty registries even if an unmount throws.
+  const entries = mountedRootEntries.splice(0, mountedRootEntries.length)
+  mountedContainers.clear()
+
+  const errors = []
+  entries.forEach(({root, container}) => {
+    try {
+      act(() => {
+        root.unmount()
+      })
+    } catch (error) {
+      // Keep unloading the remaining roots: one throwing effect cleanup must
+      // not leave later roots (and their listeners/state) alive into the next
+      // test. The original error(s) are re-thrown after every root is released
+      // so they are still attributed to the test that triggered cleanup.
+      errors.push(error)
+    }
+
+    try {
+      removeContainerFromDocument(container)
+    } catch (error) {
+      errors.push(error)
     }
   })
-  mountedRootEntries.length = 0
-  mountedContainers.clear()
+
+  if (errors.length > 0) {
+    throw aggregateCleanupErrors(errors)
+  }
+}
+
+// A synchronous no-op `act` barrier. Lifecycle calls already flush through
+// `act`, but a re-entrant unmount (for example one hook's `unmount` invoked
+// from another hook's effect) can leave passive cleanup work parked in the
+// act queue. Draining an empty act scope makes those errors surface while the
+// current call is still on the stack, instead of being reported by a later
+// test's act or cleanup.
+function flushActBarrier() {
+  act(() => {})
 }
 
 function renderHook(renderCallback, options = {}) {
@@ -340,27 +402,154 @@ function renderHook(renderCallback, options = {}) {
     throw error
   }
 
-  const result = React.createRef()
+  // Stable holder kept for backwards compatibility: `result.current` is the
+  // latest value committed by the hook. A plain object (rather than
+  // React.createRef) lets us attach the terminal fields below; the object is
+  // never handed to React, it is only the public result handle. The terminal
+  // fields describe the latest render generation so callers can judge
+  // success/failure/cancellation directly without knowing about React's
+  // commit/act internals.
+  const result = {
+    current: undefined,
+    status: 'idle',
+    error: undefined,
+    generation: 0,
+  }
 
-  function TestComponent({renderCallbackProps}) {
-    const pendingResult = renderCallback(renderCallbackProps)
+  let currentGeneration = 0
+  let closed = false
+  let latestTerminal = {generation: 0, status: 'idle'}
+  // Errors React reports outside an act flush for this hook's root (for
+  // example a passive cleanup wave deferred by a re-entrant unmount). Captured
+  // here instead of reaching the global error handler / the next test.
+  let deferredError
+
+  function recordTerminal(terminal) {
+    latestTerminal = terminal
+    result.generation = terminal.generation
+    result.status = terminal.status
+    result.error = terminal.status === 'error' ? terminal.error : undefined
+  }
+
+  function handleRootUncaughtError(error) {
+    // Keep the first/original error; later waves must not overwrite it.
+    if (deferredError === undefined) {
+      deferredError = error
+    }
+    recordTerminal({
+      generation: currentGeneration,
+      status: 'error',
+      error: deferredError,
+    })
+  }
+
+  function TestComponent({renderCallbackProps, generation}) {
+    // Capture the hook's terminal for exactly this render generation. The
+    // error is re-thrown unchanged below so React/`act` still deliver it to
+    // the caller of `renderHook`/`rerender` (the current test) with the
+    // original error identity and stack.
+    let terminal
+    try {
+      const value = renderCallback(renderCallbackProps)
+      terminal = {generation, status: 'success', value}
+    } catch (error) {
+      terminal = {generation, status: 'error', error}
+    }
+
+    // Only the active generation of a live instance may publish. React may
+    // replay renders (StrictMode) or flush a superseded commit; those must not
+    // overwrite the terminal of the render the caller is waiting on.
+    if (!closed && generation === currentGeneration) {
+      recordTerminal(terminal)
+    }
 
     React.useEffect(() => {
-      result.current = pendingResult
+      // Historical behavior: publish the committed result in an effect (the
+      // surrounding `act` flushes it before the render call returns). The
+      // generation/closed guards reject results from stale or unmounted
+      // generations.
+      if (
+        !closed &&
+        generation === currentGeneration &&
+        terminal.status === 'success'
+      ) {
+        result.current = terminal.value
+      }
     })
+
+    if (terminal.status === 'error') {
+      throw terminal.error
+    }
 
     return null
   }
 
-  const {rerender: baseRerender, unmount} = render(
-    <TestComponent renderCallbackProps={initialProps} />,
-    renderOptions,
+  const {rerender: baseRerender, unmount: baseUnmount} = render(
+    <TestComponent renderCallbackProps={initialProps} generation={0} />,
+    {
+      ...renderOptions,
+      __rtlOnUncaughtError: handleRootUncaughtError,
+    },
   )
 
   function rerender(rerenderCallbackProps) {
-    return baseRerender(
-      <TestComponent renderCallbackProps={rerenderCallbackProps} />,
-    )
+    if (closed) {
+      // After unmount the instance is terminal: refuse new renders instead of
+      // touching a root that React has already closed. The caller gets a
+      // distinguishable rejection rather than React's internal unmounted-root
+      // error or a silently stale result.
+      const error = new Error(
+        'Cannot rerender a renderHook result after it has been unmounted.',
+      )
+      recordTerminal({
+        generation: currentGeneration,
+        status: 'cancelled',
+        error,
+      })
+      throw error
+    }
+
+    const generation = currentGeneration + 1
+    currentGeneration = generation
+    try {
+      baseRerender(
+        <TestComponent
+          renderCallbackProps={rerenderCallbackProps}
+          generation={generation}
+        />,
+      )
+      return undefined
+    } catch (error) {
+      // A hook-body error was already recorded by TestComponent. If the throw
+      // originates from a flushed effect/cleanup or act barrier, record it as
+      // this generation's error terminal as well. The original error is
+      // always re-thrown to the caller of this `rerender` (the current test).
+      if (
+        latestTerminal.generation !== generation ||
+        latestTerminal.status !== 'error'
+      ) {
+        recordTerminal({generation, status: 'error', error})
+      }
+      throw error
+    }
+  }
+
+  function unmount() {
+    if (closed) {
+      // Idempotent: repeated unmount triggers teardown/cleanups exactly once
+      // and cannot duplicate submissions or re-open a closed instance.
+      return
+    }
+    closed = true
+    const generation = currentGeneration
+    try {
+      baseUnmount()
+      flushActBarrier()
+      recordTerminal({generation, status: 'cancelled'})
+    } catch (error) {
+      recordTerminal({generation, status: 'error', error})
+      throw error
+    }
   }
 
   return {result, rerender, unmount}
