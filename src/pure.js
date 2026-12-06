@@ -79,13 +79,112 @@ configureDTL({
 // Ideally we'd just use a WeakMap where containers are keys and roots are values.
 // We use two variables so that we can bail out in constant time when we render with a new container (most common use case)
 /**
+ * Every root is tracked as an entry with a stable `id` and a `closed` flag.
+ * `closed` is set as soon as the root is unmounted (either through the
+ * `unmount` returned by `render` or through `cleanup`), so cleanup only
+ * unmounts roots that are still mounted and repeated cleanup is idempotent.
+ * The `id` keeps roots distinguishable when a container is rendered into
+ * again after its previous root was closed.
+ * @typedef {Object} MountedRootEntry
+ * @property {number} id
+ * @property {import('react-dom').Container} container
+ * @property {ReturnType<typeof createConcurrentRoot>} root
+ * @property {boolean} closed
+ */
+/**
  * @type {Set<import('react-dom').Container>}
  */
 const mountedContainers = new Set()
 /**
- * @type Array<{container: import('react-dom').Container, root: ReturnType<typeof createConcurrentRoot>}>
+ * @type Array<MountedRootEntry>
  */
 const mountedRootEntries = []
+
+let nextRootId = 0
+
+function removeContainerFromDocument(container) {
+  // `document.body` can be `null` when rendering into `document` on React 18,
+  // since unmounting that root removes the `<html>` element.
+  if (document.body != null && container.parentNode === document.body) {
+    document.body.removeChild(container)
+  }
+}
+
+function closeRootEntry(rootEntry) {
+  // Mark the entry before unmounting so a re-entrant or repeated call (for
+  // example the `unmount` returned by `render` followed by the automatic
+  // `afterEach` cleanup) never unmounts the same root twice and never leaves
+  // the entry in a half-closed state.
+  if (rootEntry.closed) {
+    return
+  }
+  rootEntry.closed = true
+  act(() => {
+    rootEntry.root.unmount()
+  })
+}
+
+function createRootEntry(
+  container,
+  {
+    legacyRoot,
+    hydrate,
+    onCaughtError,
+    onRecoverableError,
+    ui,
+    wrapper: WrapperComponent,
+    reactStrictMode,
+  },
+) {
+  const createRootImpl = legacyRoot ? createLegacyRoot : createConcurrentRoot
+  const root = createRootImpl(container, {
+    hydrate,
+    onCaughtError,
+    onRecoverableError,
+    ui,
+    wrapper: WrapperComponent,
+    reactStrictMode,
+  })
+
+  const rootEntry = {
+    id: ++nextRootId,
+    container,
+    root,
+    closed: false,
+  }
+  mountedRootEntries.push(rootEntry)
+  // we'll add it to the mounted containers regardless of whether it's actually
+  // added to document.body so the cleanup method works regardless of whether
+  // they're passing us a custom container or not.
+  mountedContainers.add(container)
+
+  return rootEntry
+}
+
+function releaseRootEntry(rootEntry) {
+  try {
+    closeRootEntry(rootEntry)
+  } catch {
+    // The error that caused the render to fail is the one callers observe;
+    // still make sure the root, its container and the registry are released.
+  } finally {
+    removeContainerFromDocument(rootEntry.container)
+    const index = mountedRootEntries.indexOf(rootEntry)
+    // `releaseRootEntry` is only called for an entry created and registered by
+    // the same `render` call, so the entry is always present in the array.
+    /* istanbul ignore next -- defensive guard for the invariant above */
+    if (index !== -1) {
+      mountedRootEntries.splice(index, 1)
+    }
+    if (
+      !mountedRootEntries.some(
+        otherEntry => otherEntry.container === rootEntry.container,
+      )
+    ) {
+      mountedContainers.delete(rootEntry.container)
+    }
+  }
+}
 
 function strictModeIfNeeded(innerElement, reactStrictMode) {
   return reactStrictMode ?? getConfig().reactStrictMode
@@ -169,11 +268,12 @@ function renderRoot(
     container,
     hydrate,
     queries,
-    root,
+    rootEntry,
     wrapper: WrapperComponent,
     reactStrictMode,
   },
 ) {
+  const {root} = rootEntry
   act(() => {
     if (hydrate) {
       root.hydrate(
@@ -204,15 +304,13 @@ function renderRoot(
         : // eslint-disable-next-line no-console,
           console.log(prettyDOM(el, maxLength, options)),
     unmount: () => {
-      act(() => {
-        root.unmount()
-      })
+      closeRootEntry(rootEntry)
     },
     rerender: rerenderUi => {
       renderRoot(rerenderUi, {
         container,
         baseElement,
-        root,
+        rootEntry,
         wrapper: WrapperComponent,
         reactStrictMode,
       })
@@ -274,11 +372,12 @@ function render(
     container = baseElement.appendChild(document.createElement('div'))
   }
 
-  let root
+  let rootEntry
+  let createdRootEntry = false
   // eslint-disable-next-line no-negated-condition -- we want to map the evolution of this over time. The root is created first. Only later is it reused so we don't want to read the case that happens later first.
   if (!mountedContainers.has(container)) {
-    const createRootImpl = legacyRoot ? createLegacyRoot : createConcurrentRoot
-    root = createRootImpl(container, {
+    rootEntry = createRootEntry(container, {
+      legacyRoot,
       hydrate,
       onCaughtError,
       onRecoverableError,
@@ -286,43 +385,67 @@ function render(
       wrapper,
       reactStrictMode,
     })
-
-    mountedRootEntries.push({container, root})
-    // we'll add it to the mounted containers regardless of whether it's actually
-    // added to document.body so the cleanup method works regardless of whether
-    // they're passing us a custom container or not.
-    mountedContainers.add(container)
+    createdRootEntry = true
   } else {
-    mountedRootEntries.forEach(rootEntry => {
-      // Else is unreachable since `mountedContainers` has the `container`.
-      // Only reachable if one would accidentally add the container to `mountedContainers` but not the root to `mountedRootEntries`
-      /* istanbul ignore else */
-      if (rootEntry.container === container) {
-        root = rootEntry.root
-      }
-    })
+    rootEntry = mountedRootEntries.find(
+      entry => entry.container === container && !entry.closed,
+    )
+    if (rootEntry === undefined) {
+      // The container is known to the registry but its root was already closed
+      // (for example via the `unmount` returned by a previous `render`).
+      // Create a fresh root for it instead of reusing the closed one.
+      rootEntry = createRootEntry(container, {
+        legacyRoot,
+        hydrate,
+        onCaughtError,
+        onRecoverableError,
+        ui,
+        wrapper,
+        reactStrictMode,
+      })
+      createdRootEntry = true
+    }
   }
 
-  return renderRoot(ui, {
-    container,
-    baseElement,
-    queries,
-    hydrate,
-    wrapper,
-    root,
-    reactStrictMode,
-  })
+  try {
+    return renderRoot(ui, {
+      container,
+      baseElement,
+      queries,
+      hydrate,
+      wrapper,
+      rootEntry,
+      reactStrictMode,
+    })
+  } catch (error) {
+    // The root has already been created and registered at this point. If the
+    // initial render fails, release that root so a failed render never leaves a
+    // registered, half-mounted root that later cleanup or the next test would
+    // touch. Re-throw the original error to keep the public error contract.
+    if (createdRootEntry) {
+      releaseRootEntry(rootEntry)
+    }
+    throw error
+  }
 }
 
 function cleanup() {
-  mountedRootEntries.forEach(({root, container}) => {
-    act(() => {
-      root.unmount()
-    })
-    if (container.parentNode === document.body) {
-      document.body.removeChild(container)
+  // Unmount every root that is still open first. Entries already closed through
+  // the `unmount` returned by `render` are skipped, so cleanup only removes
+  // instances that are still mounted.
+  mountedRootEntries.forEach(rootEntry => {
+    if (!rootEntry.closed) {
+      closeRootEntry(rootEntry)
     }
   })
+
+  // Detach the containers after all roots have been unmounted.
+  mountedRootEntries.forEach(rootEntry => {
+    removeContainerFromDocument(rootEntry.container)
+  })
+
+  // Reset the registry. Calling cleanup again is therefore a no-op, and roots
+  // from a previous cleanup can never be picked up by a later one.
   mountedRootEntries.length = 0
   mountedContainers.clear()
 }
